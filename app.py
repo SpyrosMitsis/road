@@ -80,7 +80,9 @@ def load_data():
     if not c.index.is_unique:
         raise ValueError("Collision identifiers must be unique.")
     c["district"] = c.pop("local_authority_ons_district").replace("-1", "Unrecorded").fillna("Unrecorded")
-    c["weekday"] = pd.to_datetime(c.pop("date"), format="%d/%m/%Y").dt.day_of_week
+    date = pd.to_datetime(c.pop("date"), format="%d/%m/%Y")
+    c["weekday"] = date.dt.day_of_week
+    c["month"] = date.dt.month
     c["hour"] = pd.to_numeric(c.pop("time").str[:2], errors="coerce")
     rc, rn = c.pop("first_road_class"), c.pop("first_road_number")
     c["road"] = rc.map(ROAD_CLASS).fillna("Unknown road")
@@ -129,7 +131,7 @@ BLOCK = 24000
 
 def spatial_index():
     columns = ["location_easting_osgr", "location_northing_osgr", "latitude", "longitude",
-               "collision_year", "collision_severity", "weather_conditions", "district", "road", "junction"]
+               "collision_year", "month", "collision_severity", "weather_conditions", "district", "road", "junction"]
     frame = COLLISIONS[columns].dropna(subset=columns[:2]).reset_index(drop=True)
     for col in ("road", "district", "junction"):
         frame[col] = frame[col].astype("category")
@@ -158,7 +160,7 @@ def hex_indices(easting, northing, width):
 
 
 @lru_cache(maxsize=96)
-def hex_payload(key, width, bounds):
+def hex_payload(key, width, bounds, comparison=None):
     """Cache compressed viewport cells. A one-cell halo preserves complete cell counts.
 
     Each row carries the raw counts required for both map measures. The browser
@@ -176,6 +178,11 @@ def hex_payload(key, width, bounds):
     for col, value in zip(("collision_year", "collision_severity", "weather_conditions", "district"), key):
         if value != "all":
             mask &= d[col].eq(value)
+    if comparison:
+        earlier, later, month = comparison
+        mask &= d.collision_year.isin([earlier,later])
+        if month:
+            mask &= d.month.eq(month)
     d = d.loc[mask].copy()
     if d.empty:
         return EMPTY_HEX_PAYLOAD
@@ -186,6 +193,9 @@ def hex_payload(key, width, bounds):
     cells = ["q", "r"]
     g = d.groupby(cells, sort=False).agg(n=("fatal","size"), fatal=("fatal","sum"),
                                          serious=("serious","sum"), junctions=("junctions","sum"))
+    if comparison:
+        g["before"] = d.collision_year.eq(earlier).groupby([d.q,d.r],sort=False).sum()
+        g["after"] = g.n - g.before
     for field in ("district", "road"):
         frequencies = d.groupby([*cells, field], observed=True).size().rename("count").reset_index()
         winners = frequencies.sort_values(["count", field], ascending=[False, True]).drop_duplicates(cells)
@@ -204,6 +214,8 @@ def hex_payload(key, width, bounds):
     lon, lat = GRID_TO_LONLAT.transform(x[:, None]+radius*np.cos(angles), y[:, None]+radius*np.sin(angles))
     g["ring"] = np.stack((lon,lat),axis=-1).round(6).tolist()
     fields = ["n","fatal","serious","junctions","district","road","lon","lat","ring"]
+    if comparison:
+        fields.extend(["before","after"])
     return gzip.compress(g[fields].to_json(orient="values", double_precision=6).encode(), compresslevel=2)
 
 
@@ -221,9 +233,15 @@ def pin_payload(key, west, south, east, north):
 def map_request():
     try:
         key = filter_key(*(request.args[name] for name in ("year","severity","weather","district")))
+        comparison = None
+        if "then" in request.args:
+            a,b,m = (int(request.args[k]) for k in ("then","now","month"))
+            if not (a in YEARS and b in YEARS and a < b and 0 <= m <= 12):
+                raise ValueError
+            comparison = a,b,m
         width = int(request.args["width"])
         west,south,east,north = map(float, request.args["bounds"].split(","))
-        if width not in (0, *HEX_WIDTHS) or not all(map(math.isfinite, (west,south,east,north))):
+        if (width == 0 and comparison) or width not in (0, *HEX_WIDTHS) or not all(map(math.isfinite, (west,south,east,north))):
             raise ValueError
         if key[3] != "all" and key[3] not in DISTRICTS:
             raise ValueError
@@ -239,7 +257,7 @@ def map_request():
         step = 8*width
         bounds = (math.floor(a/step)*step-width, math.floor(b/step)*step-width,
                   math.ceil(c/step)*step+width, math.ceil(d/step)*step+width)
-        payload = hex_payload(key,width,bounds)
+        payload = hex_payload(key,width,bounds,comparison)
     return Response(payload, mimetype="application/json", headers={"Content-Encoding":"gzip",
                     "Cache-Control":"private, max-age=3600"})
 
@@ -418,10 +436,102 @@ def people_chart(key, groups, contexts, outcomes, detail, spacing, focus):
                             for r in rows], "View displayed casualty pathways")], className="panel")
 
 
+MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+DECREASE, INCREASE, NEUTRAL = "#236ba2", "#b95218", "#677785"
+
+
+def year_options(years):
+    return [{"label": str(y), "value": str(y)} for y in years]
+
+
+def change_text(before, after):
+    return f"{after-before:+,} collisions" if before != after else "No change"
+
+
+@lru_cache(maxsize=24)
+def monthly_counts(severity, weather, district):
+    selected = records(("all", severity, weather, district))
+    return selected.groupby(["collision_year", "month"]).size().unstack(fill_value=0).reindex(
+        index=YEARS, columns=range(1,13), fill_value=0)
+
+
+@lru_cache(maxsize=32)
+def group_counts(key, month):
+    selected = records(key)
+    if month:
+        selected = selected[selected.month.eq(month)]
+    return CASUALTIES[CASUALTIES.index.isin(selected.index)].groupby("group", observed=True).ksi.agg(
+        all="size", severe="sum")
+
+
+def compare_plots(then, now, filters, month, casualty_measure):
+    counts = monthly_counts(*filters)
+    annual = counts.sum(axis=1)
+    trend = go.Figure(go.Scatter(x=YEARS, y=annual, mode="lines+markers",
+        line=dict(color="#839aaa", width=3), marker=dict(size=8, color="#546c80"), showlegend=False,
+        hovertemplate="%{x} · %{y:,} collisions<extra></extra>"))
+    for year, label, colour in [(then,"Then",DECREASE), (now,"Now",INCREASE)]:
+        trend.add_scatter(x=[year], y=[annual[year]], mode="markers", name=f"{label} · {year}",
+                          marker=dict(size=14, color=colour, line=dict(width=2,color="white")),
+                          hovertemplate="%{x} · %{y:,} collisions<extra></extra>")
+    trend.update_layout(xaxis=dict(tickmode="array",tickvals=YEARS), yaxis_title="Reported collisions",
+                        yaxis_rangemode="tozero", legend=dict(orientation="h",y=1.15))
+    before, after = counts.loc[then], counts.loc[now]
+    delta = after-before
+    bars = go.Figure(go.Bar(x=MONTHS, y=delta, customdata=np.column_stack([before,after]),
+        marker_color=[INCREASE if n>0 else DECREASE if n<0 else NEUTRAL for n in delta],
+        marker_opacity=[1 if not month or i==month else .45 for i in range(1,13)],
+        hovertemplate=(f"%{{x}}<br>{then}: %{{customdata[0]:,}} collisions<br>{now}: %{{customdata[1]:,}} collisions"
+                       "<br>Change: %{y:+,}<extra></extra>")))
+    bars.update_layout(yaxis_title="Change in collisions",yaxis_zerolinecolor=INK,clickmode="event",
+                       xaxis=dict(type="category",tickmode="array",tickvals=MONTHS))
+    pairs = pd.concat([group_counts((y,*filters),month)[casualty_measure] for y in (then,now)],axis=1)
+    pairs.columns = ["then","now"]
+    pairs = pairs.fillna(0).astype(int)
+    pairs["change"] = pairs["now"] - pairs["then"]
+    pairs = pairs.sort_values("change",key=abs, ascending=False)
+    if pairs.empty:
+        users = empty("No casualties match these filters.")
+    else:
+        users = go.Figure()
+        for label, row in pairs.iterrows():
+            users.add_scatter(x=[row["then"],row["now"]], y=[label,label], mode="lines",
+                              line=dict(width=3,color="#bac8d0"),hoverinfo="skip",showlegend=False)
+        for col, year, symbol, colour in [("now",now,"circle",INCREASE),("then",then,"circle-open",DECREASE)]:
+            users.add_scatter(x=pairs[col], y=pairs.index, mode="markers", name=f"{col.title()} · {year}",
+                marker=dict(size=14 if col=="then" else 9,symbol=symbol,color=colour,line=dict(width=2)),
+                customdata=pairs[["then","now","change"]].to_numpy(),
+                hovertemplate=(f"%{{y}}<br>{then}: %{{customdata[0]:,}} people<br>{now}: %{{customdata[1]:,}} people"
+                               "<br>Change: %{customdata[2]:+,}<extra></extra>"))
+        users.update_layout(xaxis_title="Casualties" if casualty_measure=="all" else "People killed or seriously injured",
+                            yaxis=dict(categoryorder="array",categoryarray=pairs.index[::-1].tolist(),automargin=True),
+                            legend=dict(orientation="h",y=1.13),xaxis_rangemode="tozero")
+    for fig in (trend,bars,users):
+        fig.update_layout(margin=dict(l=58,r=20,t=45,b=55),paper_bgcolor="white",plot_bgcolor="white",
+                          font=dict(family="Arial, sans-serif",color=INK,size=14))
+    return trend, bars, users
+
+
+def compare_panel():
+    def plot(ident, title):
+        return html.Div([html.H3(title),dcc.Graph(id=ident, responsive=True,style={"height":"320px","minHeight":"320px"},config={"displaylogo":False})],
+                        className="panel comparison-plot")
+    return html.Div([
+        html.Div([plot("trend-years","Five-year collision trend"),plot("change-months","Monthly change in collisions")],
+                 className="comparison-grid"),
+        html.Div([field("comparison-month","Map and casualty month",options(dict(enumerate(MONTHS,1)),"All months"),"all"),
+                  html.Button(id="clear-month",hidden=True,title="Clear selected month"),
+                  html.Div([html.Label("Minimum Then count per cell",htmlFor="min-baseline"),
+                            dcc.Input(id="min-baseline",type="number",min=0,step=1,value=0,debounce=True)])],
+                 className="comparison-controls"),
+        html.P("Blue shows fewer collisions, orange shows more, and pale grey shows little or no change.",className="help")
+    ], id="compare-before", hidden=True)
+
+
 def spatial_panel():
     return html.Div([
         dcc.Store(id="map-settings", data=dict(url=app.get_relative_path("/hex-data"),
-                  land=app.get_asset_url("land.json"), widths=HEX_WIDTHS, extents=MAP_EXTENTS)),
+                  land=app.get_asset_url("land.json"), widths=HEX_WIDTHS, extents=MAP_EXTENTS, names=NAMES)),
         dcc.Store(id="map-ready"),
         html.Dialog([
             html.Canvas(id="collision-map", tabIndex=0, **{"aria-label":
@@ -439,6 +549,10 @@ def spatial_panel():
             html.A("© OpenStreetMap contributors", href="https://www.openstreetmap.org/copyright",
                    className="map-credit", target="_blank", rel="noopener"),
         ], id="map-frame", open=True, className="hex-map panel", **{"aria-label": "Collision map"}),
+        html.Details([html.Summary("View the largest visible changes"),html.Div(html.Table([
+            html.Thead(html.Tr([html.Th(h,scope="col") for h in
+                ("Leading district","Most frequent road","Centre (°N, °E)","Then","Now","Change")])),
+            html.Tbody(id="comparison-map-rows")]),className="overflow")], id="comparison-map-table",hidden=True)
     ], id="spatial-panel")
 
 
@@ -517,6 +631,12 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;p
 .hero-relief figcaption{font-size:14px;color:#42586c}.headinner h1{font-size:clamp(34px,4vw,60px)}
 @media(max-width:650px){.headinner{grid-template-columns:1fr;gap:0}.headinner>div{padding:15px 0}
 .hero-relief{margin-bottom:10px}.hero-relief img{height:150px}.headinner .story{margin-top:5px}}
+[hidden]{display:none!important}#two-years{display:flex;gap:8px}#two-years>div{flex:1}
+.comparison-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.comparison-plot h3{margin:12px 16px;font:normal 24px var(--serif)}
+.comparison-grid .dash-graph{height:310px}.comparison-controls{display:flex;gap:16px;flex-wrap:wrap;align-items:end;margin:15px 0}
+.comparison-controls input{height:38px;max-width:110px;padding:4px 8px}.comparison-kpis{grid-template-columns:repeat(5,minmax(0,1fr))}
+#compare-after{margin-top:16px}#clear-month{border-radius:20px}.comparison-kpis .note{font-variant-numeric:tabular-nums}
+@media(max-width:850px){.comparison-grid{grid-template-columns:1fr}.comparison-kpis{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}.tabs{flex-wrap:wrap}.comparison-plot .cardhead{flex-wrap:wrap}}
 """
 app.index_string = app.index_string.replace("</head>", "<style>" + CSS + "</style></head>").replace(
     "<html>", '<html lang="en">')
@@ -530,7 +650,8 @@ VIEWS = {
             "Each person contributes one path. For pedestrians, the middle column identifies the linked vehicle. "
             "For occupants and riders it shows a linked injured pedestrian, then the other vehicle in a two-vehicle collision, "
             "or a multiple-vehicle context. Single-vehicle cases use recorded object strikes. "
-            "The last column shows each person’s injury severity. Select items in any column to filter the diagram. Click a node to highlight its paths end to end. Click it again to clear.")}
+            "The last column shows each person’s injury severity. Select items in any column to filter the diagram. Click a node to highlight its paths end to end. Click it again to clear."),
+    "compare": ("Historical change", "How has road safety changed?", "Annual totals use the full year. Click a monthly bar to explore that month on the map and in the road-user comparison.")}
 
 
 app.layout = html.Div([
@@ -545,7 +666,9 @@ app.layout = html.Div([
         ], className="headinner")),
     html.Main([
         html.Section([
-            field("year", "Reporting year", options({str(y): str(y) for y in YEARS}, "All years"), "all"),
+            html.Div(field("year", "Reporting year", options({str(y): str(y) for y in YEARS}, "All years"), "all"),id="one-year"),
+            html.Div([field("then-year","Then",year_options(YEARS[:-1]),YEARS[0]),
+                      field("now-year","Now",year_options(YEARS[1:]),YEARS[-1])],id="two-years",hidden=True),
             field("severity", "Collision severity", options(SEVERITY, "All severities"), "all"),
             field("weather", "Weather", options(WEATHER, "All weather"), "all"),
             field("district", "Local authority district",
@@ -557,13 +680,19 @@ app.layout = html.Div([
                       kpi("Severe & fatal rate", "rate", "Share of all selected collisions"),
                       kpi("Most vulnerable group", "group-kpi", "Highest severe casualty count¹"),
                       kpi("Peak risk window", "peak", "Most incidents in a two-hour window")],
-                     className="kpis", **{"aria-label": "Selection summary", "aria-live": "polite"}),
+                     id="ordinary-kpis", className="kpis", **{"aria-label": "Selection summary", "aria-live": "polite"}),
+        html.Section(id="comparison-kpis",className="kpis comparison-kpis",hidden=True, **{"aria-live":"polite"}),
         dcc.Tabs(id="active-view", value="where", className="tabs", mobile_breakpoint=0,
                  children=[dcc.Tab(label=label, value=t, className="view-tab",
                                    selected_className="selected-tab")
-                           for t, label in zip(VIEWS, ["Where · Hotspots", "When · Timing", "Who & what · Dynamics"])]),
+                           for t, label in zip(VIEWS, ["Where · Hotspots", "When · Timing", "Who & what · Dynamics","Then vs Now"])]),
         html.Section([html.Div([html.Div([html.Div(id="rq", className="eyebrow"), html.H2(id="question")]),
-                     ], className="sectiontop"), flow_editor(), spatial_panel(), dcc.Loading(html.Div(id="charts"), color="#284e69"), html.P(id="help", className="help")
+                     ], className="sectiontop"), flow_editor(), compare_panel(), spatial_panel(),
+                     html.Div([html.Div([html.H3("Which road users saw the largest change?"),
+                          field("casualty-measure","Count",[{"label":"All casualties","value":"all"},
+                                {"label":"Killed or seriously injured","value":"severe"}],"all")],className="cardhead"),
+                          dcc.Graph(id="change-users",responsive=True,style={"height":"425px","minHeight":"425px"},config={"displaylogo":False})],
+                          id="compare-after",className="panel comparison-plot",hidden=True), dcc.Loading(html.Div(id="charts"), color="#284e69"), html.P(id="help", className="help")
                      ], id="view", **{"aria-labelledby":"question"}),
         html.Footer([html.A("STATS19 road safety open data", href=SOURCE),
                      f" · {YEARS[0]}–{YEARS[-1]} · Police-reported personal injury collisions in Great Britain. "
@@ -603,7 +732,8 @@ FILTERS = [Input(i, "value") for i in ("year", "severity", "weather", "district"
 app.clientside_callback(
     ClientsideFunction(namespace="atlas", function_name="mapView"),
     Output("map-ready", "data"), Input("active-view", "value"), *FILTERS,
-    Input("reset", "n_clicks"), State("map-settings", "data"))
+    Input("reset", "n_clicks"), *[Input(i,"value") for i in
+        ("then-year","now-year","comparison-month","min-baseline")], State("map-settings", "data"))
 
 
 @app.callback(Output("total", "children"), Output("rate", "children"),
@@ -637,9 +767,73 @@ def render(view, groups, contexts, outcomes, detail, spacing, focus, *selection)
         chart = None
     elif view == "when":
         chart = time_chart(key)
+    elif view == "compare":
+        chart = None
     else:
         chart = people_chart(key, groups, contexts, outcomes, detail, spacing, focus)
-    return label, title, caption, view != "where", view != "who", chart
+    return label, title, caption, view not in ("where","compare"), view != "who", chart
+
+
+@app.callback(*[Output(i,"hidden") for i in ("one-year","two-years","ordinary-kpis","comparison-kpis",
+                                              "compare-before","compare-after","comparison-map-table")],Input("active-view","value"))
+def comparison_visibility(view):
+    compare = view == "compare"
+    return compare, not compare, compare, not compare, not compare, not compare, not compare
+
+
+@app.callback(Output("then-year","options"), Output("now-year","options"),
+              Input("then-year","value"), Input("now-year","value"))
+def valid_year_choices(then, now):
+    return year_options(y for y in YEARS if y < int(now)), year_options(y for y in YEARS if y > int(then))
+
+
+@app.callback(Output("comparison-month","value"),Input("change-months","clickData"),
+              Input("clear-month","n_clicks"),Input("reset","n_clicks"),prevent_initial_call=True)
+def pick_month(click, *_):
+    if ctx.triggered_id in ("reset","clear-month"):
+        return "all"
+    point = next(iter((click or {}).get("points",[])),{})
+    return str(MONTHS.index(point["x"])+1) if point.get("x") in MONTHS else no_update
+
+
+@app.callback(Output("clear-month","children"),Output("clear-month","hidden"),Input("comparison-month","value"))
+def month_chip(value):
+    return ("",True) if value=="all" else (f"{MONTHS[int(value)-1]} ×",False)
+
+
+@app.callback(Output("then-year","value"),Output("now-year","value"),Output("min-baseline","value"),
+              Output("casualty-measure","value"),
+              Input("reset","n_clicks"),prevent_initial_call=True)
+def reset_comparison(_):
+    return str(YEARS[0]),str(YEARS[-1]),0,"all"
+
+
+@app.callback(Output("trend-years","figure"),Output("change-months","figure"),Output("change-users","figure"),
+              Input("active-view","value"),Input("then-year","value"),Input("now-year","value"),
+              Input("comparison-month","value"),Input("casualty-measure","value"),*FILTERS[1:])
+def update_comparison(view, then, now, month, measure, *selection):
+    if view != "compare":
+        return (no_update,)*3
+    return compare_plots(int(then),int(now),filter_key("all",*selection)[1:],
+                         0 if month=="all" else int(month), measure)
+
+
+@app.callback(Output("comparison-kpis","children"),Input("active-view","value"),Input("then-year","value"),
+              Input("now-year","value"),*FILTERS[1:])
+def comparison_kpis(view, then, now, *filters):
+    if view != "compare":
+        return no_update
+    old, new = (records(filter_key(y,*filters)) for y in (then,now))
+    old_k, new_k = (int(frame.collision_severity.isin([1,2]).sum()) for frame in (old,new))
+    a,b = (summary(y,*filters) for y in (then,now))
+    items = [("Reported collisions",a[0],b[0],change_text(len(old),len(new))),
+             ("Severe or fatal collisions",f"{old_k:,}",f"{new_k:,}",change_text(old_k,new_k)),
+             ("Severe & fatal share",a[1],b[1],"Share of reported collisions"),
+             ("Most vulnerable group¹",a[2],b[2],"Highest severe casualty count"),
+             ("Peak risk window",a[3],b[3],"Busiest two-hour window")]
+    return [dbc.Card([html.Div(f"{now} · {title}",className="klabel"),html.Strong(after),
+                      html.Div(f"{then} · {before}",className="note"),html.Div(change,className="note")],
+                     className="kpi") for title,before,after,change in items]
 
 
 if __name__ == "__main__":
