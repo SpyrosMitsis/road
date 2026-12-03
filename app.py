@@ -11,7 +11,6 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from dash import ClientsideFunction, Dash, Input, Output, State, ctx, dcc, html, no_update
-from plotly.colors import sample_colorscale
 
 DATA = Path(__file__).resolve().parent / "data"
 SOURCE = "https://www.gov.uk/government/statistical-data-sets/road-safety-open-data"
@@ -25,12 +24,7 @@ WEATHER = {1: "Fine", 2: "Rain", 3: "Snow", 4: "Fine with high winds",
            8: "Other", 9: "Unknown", -1: "Unrecorded"}
 ROAD_CLASS = {1: "Motorway", 2: "A(M)", 3: "A road", 4: "B road",
              5: "C road", 6: "Unclassified road", -1: "Unknown road"}
-# The source supplies ONS identifiers. Retain them in every district option.
-NAMES = {"E08000025": "Birmingham", "E08000035": "Leeds", "E09000033": "Westminster",
-         "E09000022": "Lambeth", "E08000032": "Bradford", "E09000030": "Tower Hamlets",
-         "E09000008": "Croydon", "E06000052": "Cornwall", "E08000003": "Manchester",
-         "E08000012": "Liverpool", "E06000023": "Bristol", "S12000049": "Glasgow City",
-         "S12000036": "City of Edinburgh", "W06000015": "Cardiff"}
+NAMES = pd.read_csv(DATA / "district-names.csv", index_col="code")["name"].to_dict()
 VRU = ["Pedestrians", "Pedal cyclists", "Motorcyclists"]
 
 
@@ -216,12 +210,20 @@ def hex_payload(key, width, bounds):
 EMPTY_HEX_PAYLOAD = gzip.compress(b"[]")
 
 
+def pin_payload(key, west, south, east, north):
+    rows = records(key)
+    visible = rows.longitude.between(west, east) & rows.latitude.between(south, north)
+    pins = rows.loc[visible, ["longitude", "latitude", "collision_severity", "road"]]
+    return gzip.compress(pins.reset_index().to_json(orient="values", double_precision=6).encode(),
+                         compresslevel=2)
+
+
 def map_request():
     try:
         key = filter_key(*(request.args[name] for name in ("year","severity","weather","district")))
         width = int(request.args["width"])
         west,south,east,north = map(float, request.args["bounds"].split(","))
-        if width not in HEX_WIDTHS or not all(map(math.isfinite, (west,south,east,north))):
+        if width not in (0, *HEX_WIDTHS) or not all(map(math.isfinite, (west,south,east,north))):
             raise ValueError
         if key[3] != "all" and key[3] not in DISTRICTS:
             raise ValueError
@@ -230,7 +232,9 @@ def map_request():
     # Intersect the buffered viewport with Great Britain before projecting it.
     west, south, east, north = max(-9,west), max(49,south), min(3,east), min(62,north)
     payload = EMPTY_HEX_PAYLOAD
-    if west < east and south < north:
+    if width == 0:
+        payload = pin_payload(key, west, south, east, north)
+    elif west < east and south < north:
         a,b,c,d = LONLAT_TO_GRID.transform_bounds(west,south,east,north)
         step = 8*width
         bounds = (math.floor(a/step)*step-width, math.floor(b/step)*step-width,
@@ -415,27 +419,27 @@ def people_chart(key, groups, contexts, outcomes, detail, spacing, focus):
 
 
 def spatial_panel():
-    # Keep one map and one GPU polygon source alive across filters and tab changes.
-    basemap = go.Figure(go.Scattermap(lon=[None], lat=[None], mode="markers", showlegend=False))
-    basemap.update_layout(map=dict(style="open-street-map", center=dict(lon=-3,lat=55), zoom=4),
-                          margin=dict(l=0,r=0,t=0,b=0), uirevision="hex-basemap")
-    headers = ["Leading district", "Most frequent road", "Centre (°N, °E)", "Incidents", "Fatal", "Serious", "Danger"]
     return html.Div([
-        dcc.Store(id="map-settings", data=dict(extents=MAP_EXTENTS, names=NAMES, widths=HEX_WIDTHS,
-                  colors=sample_colorscale("Cividis", np.linspace(0,1,8)), url=app.get_relative_path("/hex-data"))),
+        dcc.Store(id="map-settings", data=dict(url=app.get_relative_path("/hex-data"),
+                  land=app.get_asset_url("land.json"), widths=HEX_WIDTHS, extents=MAP_EXTENTS)),
         dcc.Store(id="map-ready"),
-        html.Div([html.Div([html.H3(id="hex-area"), html.Span(id="hex-width")], className="cardhead"),
-                  html.Div([dcc.Graph(id="flat", figure=basemap, responsive=True, className="plot",
-                                      config={"displayModeBar":False, "scrollZoom":True}),
-                            html.Div([html.Button("+", id="hex-in", title="Zoom in"),
-                                      html.Button("−", id="hex-out", title="Zoom out")], className="hex-nav"),
-                            html.Div(id="hex-legend", className="hex-legend"),
-                            html.Div(id="hex-tip", className="hex-tip", hidden=True)], className="hex-map")],
-                 className="panel"),
-        html.P(id="hex-status", className="help", role="status"),
-        html.Details([html.Summary("View the 10 highest-scoring visible hexagons"), html.Div(html.Table([
-            html.Thead(html.Tr([html.Th(h,scope="col") for h in headers])), html.Tbody(id="hex-rows")]),
-            className="overflow")])], id="spatial-panel")
+        html.Dialog([
+            html.Canvas(id="collision-map", tabIndex=0, **{"aria-label":
+                        "Collision map. Arrow keys pan; plus and minus zoom."}),
+            html.Div([html.Button(label, id=ident, title=title, **{"aria-label": title})
+                      for label, ident, title in [("+", "hex-in", "Zoom in"), ("−", "hex-out", "Zoom out"),
+                                                  ("⌂", "hex-home", "Fit selected district or Great Britain")]],
+                     className="hex-nav"),
+            html.Button("Theatre mode", id="map-theatre", type="button",
+                        **{"aria-controls": "map-frame", "aria-pressed": "false"}),
+            html.Div(id="hex-legend", className="hex-legend", role="status"),
+            html.Div(id="hex-size", className="hex-size", hidden=True,
+                     title="Hexagon diameter is measured corner to opposite corner."),
+            html.Div(id="hex-tip", className="hex-tip", hidden=True),
+            html.A("© OpenStreetMap contributors", href="https://www.openstreetmap.org/copyright",
+                   className="map-credit", target="_blank", rel="noopener"),
+        ], id="map-frame", open=True, className="hex-map panel", **{"aria-label": "Collision map"}),
+    ], id="spatial-panel")
 
 
 def options(mapping, all_label):
@@ -480,7 +484,16 @@ select{width:100%;text-overflow:ellipsis}button{cursor:pointer;background:transp
 .selected-tab{color:#fff!important;background:var(--ink)!important}
 .sectiontop{display:flex;align-items:center;justify-content:space-between;gap:18px;margin:17px 0 12px}.eyebrow{display:none}
 h2{font:normal clamp(25px,2.6vw,39px)/1.12 var(--serif);letter-spacing:-.045em}.metric{min-width:225px}.metric>div{display:flex;align-items:center;gap:10px}.metric label{white-space:nowrap;margin:0}
-.hex-map{position:relative}.hex-nav,.hex-legend,.hex-tip{position:absolute;background:white;border-radius:4px;box-shadow:0 1px 5px #192c4140;z-index:2}
+.hex-map{position:relative}.hex-nav,.hex-legend,.hex-tip,.hex-size{position:absolute;background:white;border-radius:4px;box-shadow:0 1px 5px #192c4140;z-index:2}
+dialog.hex-map{width:100%;margin:0;padding:0;color:inherit}
+dialog.hex-map:modal{position:fixed;inset:0;width:100%;height:100%;max-width:none;max-height:none;border:0;border-radius:0}
+dialog.hex-map:modal #collision-map{height:100%}
+body:has(.hex-map:modal){overflow:hidden}
+#map-theatre{position:absolute;left:62px;top:12px;background:white}
+.hex-size{top:12px;right:12px;padding:5px 9px;color:var(--ink);font-size:14px;font-variant-numeric:tabular-nums;pointer-events:none}
+#collision-map{display:block;width:100%;height:clamp(435.6px,66.55vh,726px);background:#e5eeea;touch-action:none;cursor:grab}
+#collision-map:active{cursor:grabbing}
+.map-credit{position:absolute;bottom:0;right:0;padding:2px 6px;background:#fffffff2;font-size:12px}
 .hex-nav{top:12px;left:12px;display:grid}.hex-nav button{min-width:40px;font-size:20px;line-height:1}
 .hex-legend{bottom:30px;left:12px;padding:7px 10px;font-size:14px}.hex-legend i{display:inline-block;width:80px;height:8px;margin:0 6px}
 .hex-tip{pointer-events:none;white-space:pre-line;padding:8px 12px;font-size:14px;max-width:260px}
@@ -509,7 +522,7 @@ app.index_string = app.index_string.replace("</head>", "<style>" + CSS + "</styl
     "<html>", '<html lang="en">')
 VIEWS = {
     "where": ("Spatial hotspots", "Where do collisions cluster?",
-              "Each hexagon groups collisions by location."),
+              "Darker hexagons contain more matching collisions. Zoom in to see individual collision pins."),
     "when": ("Time patterns", "When are collisions most frequent?",
              "Read across a weekday to compare hourly counts in local time. Brighter cells mean more "
              "recorded collisions. Hover for the count and the percentage that were serious or fatal."),
@@ -536,7 +549,7 @@ app.layout = html.Div([
             field("severity", "Collision severity", options(SEVERITY, "All severities"), "all"),
             field("weather", "Weather", options(WEATHER, "All weather"), "all"),
             field("district", "Local authority district",
-                  options({c: f"{NAMES[c]} · {c}" if c in NAMES else c for c in DISTRICTS},
+                  options({c: district_name(c) for c in DISTRICTS},
                           "All Great Britain"), "all"),
             html.Button("Reset filters", id="reset", title="Show all years, severities, weather and districts")
         ], className="filterbar", **{"aria-label": "Global filters"}),
@@ -550,9 +563,6 @@ app.layout = html.Div([
                                    selected_className="selected-tab")
                            for t, label in zip(VIEWS, ["Where · Hotspots", "When · Timing", "Who & what · Dynamics"])]),
         html.Section([html.Div([html.Div([html.Div(id="rq", className="eyebrow"), html.H2(id="question")]),
-                     html.Div(field("metric", "Map measure", [
-                         {"value":"score", "label":"Severity-weighted danger"},
-                         {"value":"n", "label":"Total incidents"}], "n"), id="metric-wrap", className="metric"),
                      ], className="sectiontop"), flow_editor(), spatial_panel(), dcc.Loading(html.Div(id="charts"), color="#284e69"), html.P(id="help", className="help")
                      ], id="view", **{"aria-labelledby":"question"}),
         html.Footer([html.A("STATS19 road safety open data", href=SOURCE),
@@ -590,12 +600,10 @@ def filter_key(year, severity, weather, district):
 
 FILTERS = [Input(i, "value") for i in ("year", "severity", "weather", "district")]
 
-
 app.clientside_callback(
     ClientsideFunction(namespace="atlas", function_name="mapView"),
-    Output("map-ready","data"), Output("spatial-panel","hidden"),
-    Input("active-view","value"), Input("metric","value"), *FILTERS, Input("reset","n_clicks"),
-    State("map-settings","data"))
+    Output("map-ready", "data"), Input("active-view", "value"), *FILTERS,
+    Input("reset", "n_clicks"), State("map-settings", "data"))
 
 
 @app.callback(Output("total", "children"), Output("rate", "children"),
@@ -620,15 +628,12 @@ def summary(*selection):
 
 
 @app.callback(Output("rq", "children"), Output("question", "children"), Output("help", "children"),
-              Output("metric-wrap", "hidden"), Output("flow-wrap", "hidden"), Output("charts", "children"),
-              Input("active-view", "value"), Input("metric", "value"), *[Input(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail", "layout", "focus")], *FILTERS)
-def render(view, metric, groups, contexts, outcomes, detail, spacing, focus, *selection):
+              Output("spatial-panel", "hidden"), Output("flow-wrap", "hidden"), Output("charts", "children"),
+              Input("active-view", "value"), *[Input(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail", "layout", "focus")], *FILTERS)
+def render(view, groups, contexts, outcomes, detail, spacing, focus, *selection):
     key = filter_key(*selection)
     label, title, caption = VIEWS[view]
     if view == "where":
-        caption = ("Brighter hexagons contain more reported collisions." if metric == "n" else
-                   "Brighter hexagons have a higher mean severity. Fatal collisions count as 5, serious as 3, "
-                   "and slight as 1. A single fatal collision can give a cell the maximum score.")
         chart = None
     elif view == "when":
         chart = time_chart(key)
