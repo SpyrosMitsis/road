@@ -196,11 +196,17 @@
             move(a-(x-w/2)/scale,b-(y-h/2)/scale);
         }
         const xy = e => {const b=canvas.getBoundingClientRect();return [e.clientX-b.left,e.clientY-b.top];};
-        canvas.onwheel=e=>{e.preventDefault();zoom(Math.exp(-Math.sign(e.deltaY)*.38),...xy(e));};
+        const zoomStep = 1.25;
+        canvas.onwheel=e=>{
+            e.preventDefault();
+            const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? h : 1;
+            const pixels = Math.max(-100, Math.min(100, e.deltaY * unit));
+            if (pixels) zoom(Math.exp(-pixels * .0012), ...xy(e));
+        };
         canvas.onkeydown=e=>{
             const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
             if(d){e.preventDefault();move(cx+d[0]*w*.18/scale,cy+d[1]*h*.18/scale);}
-            if(["+","=","-"].includes(e.key)){e.preventDefault();zoom(e.key==="-"?.5:2);}
+            if(["+","=","-"].includes(e.key)){e.preventDefault();zoom(e.key==="-"?1/zoomStep:zoomStep);}
         };
         canvas.onpointerdown=e=>{drag=[...xy(e),cx,cy];canvas.setPointerCapture(e.pointerId);tip.hidden=true;};
         canvas.onpointermove=e=>{
@@ -235,7 +241,7 @@
             if(hit) window.dash_clientside.set_props("district",{value:hit.r[4]});
         };
         canvas.onlostpointercapture=()=>{drag=null;};canvas.onpointerleave=()=>{tip.hidden=true;};
-        el("hex-in").onclick=()=>zoom(2);el("hex-out").onclick=()=>zoom(.5);
+        el("hex-in").onclick=()=>zoom(zoomStep);el("hex-out").onclick=()=>zoom(1/zoomStep);
         el("hex-home").onclick=()=>{fit();refresh();};
         const dialog = el("map-frame"), theatre = el("map-theatre");
         function setTheatre(expand) {

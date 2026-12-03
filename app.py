@@ -300,7 +300,7 @@ def table(head, rows, caption):
 def time_chart(key):
     counts, ksi, _ = breakdowns(key)
     rates = np.divide(100*ksi, counts, out=np.zeros_like(counts, dtype=float), where=counts>0)
-    fig = go.Figure(go.Heatmap(z=counts, y=DAYS, x=HOURS, colorscale="Cividis",
+    fig = go.Figure(go.Heatmap(z=counts, y=DAYS, x=HOURS, colorscale="Cividis_r",
          colorbar=dict(title="Incidents", thickness=12), xgap=2, ygap=2,
          customdata=np.stack([ksi, rates], axis=-1),
          hovertemplate="%{y} %{x}<br>%{z:,} incidents<br>%{customdata[0]:,} severe or fatal"
@@ -332,34 +332,30 @@ def casualty_paths(key):
 
 FLOW_STAGES = {"group": "Injured road user", "context": "Counterpart or context", "outcome": "Injury outcome"}
 PATH_LIMITS = [5, 15, 40, 100, None]
-DEFAULT_DETAIL = 2
+DEFAULT_DETAIL = PATH_LIMITS.index(15)
 
 
 def flow_editor():
-    picks = []
-    highlights = {}
+    picks = {}
     for stage, heading in FLOW_STAGES.items():
         labels = sorted(CASUALTIES[stage].unique())
         ident = f"flow-{stage}"
-        picks.append(html.Div([html.Label(heading, htmlFor=ident),
-                               dcc.Dropdown(labels, [], multi=True, id=ident,
-                                            placeholder="All items", searchable=True)]))
-        highlights.update({f"{stage}:{label}": f"{heading} · {label}" for label in labels})
+        picks[stage] = html.Div([html.Label(heading, htmlFor=ident),
+                                dcc.Dropdown(labels, [], multi=True, id=ident,
+                                             placeholder="All items", searchable=True)])
     return html.Div([
-        html.Div(picks, className="flow-picks"),
-        html.Div([
+        dcc.Store(id="flow-focus", data="all"),
+        html.Div([picks["group"], picks["outcome"], html.Button("Reset diagram", id="flow-reset")],
+                 className="flow-picks"),
+        html.Details([html.Summary("More options"), html.Div([picks["context"],
             html.Div([html.Label("Path detail · most common first", htmlFor="flow-detail"),
-                      dcc.Slider(0, 4, step=1, value=DEFAULT_DETAIL, id="flow-detail",
+                      dcc.Slider(0, 4, step=1, value=DEFAULT_DETAIL, id="flow-detail", allow_direct_input=False,
                                  marks={i: str(n) if n else "All" for i, n in enumerate(PATH_LIMITS)})]),
-            field("flow-layout", "Node spacing", options({"compact":"Compact", "spacious":"Spacious"},
-                                                        "Standard"), "all"),
-            field("flow-focus", "Highlight connected paths", options(highlights, "No highlight"), "all"),
-            html.Button("Reset diagram", id="flow-reset")
-        ], className="flow-tuning")
+        ], className="flow-extra")])
     ], id="flow-wrap", className="flow-editor", hidden=True)
 
 
-def people_chart(key, groups, contexts, outcomes, detail, spacing, focus):
+def people_chart(key, groups, contexts, outcomes, detail, focus):
     paths = casualty_paths(key)
     for stage, selected in zip(FLOW_STAGES, (groups, contexts, outcomes)):
         if selected:
@@ -409,10 +405,9 @@ def people_chart(key, groups, contexts, outcomes, detail, spacing, focus):
             alpha = (.82 if lit else .055) if focused else .36
             ribbons.append(f"rgba({rgb[0]},{rgb[1]},{rgb[2]},{alpha})")
 
-    pad, height = {"compact": (7, 450), "spacious": (23, 790)}.get(spacing, (13, 610))
     fig = go.Figure(go.Sankey(
         arrangement="fixed", valueformat=",d",
-        node=dict(label=labels, color=node_fill, pad=pad, thickness=14,
+        node=dict(label=labels, color=node_fill, pad=13, thickness=14,
                   line=dict(width=.5, color="#314657"), customdata=[100*n/total for n in amounts],
                   hovertemplate="%{label}<br>%{value:,} casualties · %{customdata:.1f}% of displayed casualties<extra></extra>"),
         link=dict(source=source, target=target, value=weights, color=ribbons, customdata=shares,
@@ -429,7 +424,7 @@ def people_chart(key, groups, contexts, outcomes, detail, spacing, focus):
     return html.Div([html.P(status,
                             className="chart-insight"),
                      html.Div(graph(fig, "Injured road user to collision context to injury outcome",
-                                    "people-graph"), className="flow-scroll", style={"--flow-height": f"{height}px"}, tabIndex=0,
+                                    "people-graph"), className="flow-scroll", tabIndex=0,
                               role="region", **{"aria-label":"Casualty flow diagram, scroll horizontally on small screens"}),
                      table([*headings, "Casualties", "Share of selection"],
                            [(r.group, r.context, r.outcome, f"{r.n:,}", f"{100*r.n/total:.1f}%")
@@ -466,16 +461,6 @@ def group_counts(key, month):
 
 def compare_plots(then, now, filters, month, casualty_measure):
     counts = monthly_counts(*filters)
-    annual = counts.sum(axis=1)
-    trend = go.Figure(go.Scatter(x=YEARS, y=annual, mode="lines+markers",
-        line=dict(color="#839aaa", width=3), marker=dict(size=8, color="#546c80"), showlegend=False,
-        hovertemplate="%{x} · %{y:,} collisions<extra></extra>"))
-    for year, label, colour in [(then,"Then",DECREASE), (now,"Now",INCREASE)]:
-        trend.add_scatter(x=[year], y=[annual[year]], mode="markers", name=f"{label} · {year}",
-                          marker=dict(size=14, color=colour, line=dict(width=2,color="white")),
-                          hovertemplate="%{x} · %{y:,} collisions<extra></extra>")
-    trend.update_layout(xaxis=dict(tickmode="array",tickvals=YEARS), yaxis_title="Reported collisions",
-                        yaxis_rangemode="tozero", legend=dict(orientation="h",y=1.15))
     before, after = counts.loc[then], counts.loc[now]
     delta = after-before
     bars = go.Figure(go.Bar(x=MONTHS, y=delta, customdata=np.column_stack([before,after]),
@@ -506,19 +491,17 @@ def compare_plots(then, now, filters, month, casualty_measure):
         users.update_layout(xaxis_title="Casualties" if casualty_measure=="all" else "People killed or seriously injured",
                             yaxis=dict(categoryorder="array",categoryarray=pairs.index[::-1].tolist(),automargin=True),
                             legend=dict(orientation="h",y=1.13),xaxis_rangemode="tozero")
-    for fig in (trend,bars,users):
+    for fig in (bars,users):
         fig.update_layout(margin=dict(l=58,r=20,t=45,b=55),paper_bgcolor="white",plot_bgcolor="white",
                           font=dict(family="Arial, sans-serif",color=INK,size=14))
-    return trend, bars, users
+    return bars, users
 
 
 def compare_panel():
-    def plot(ident, title):
-        return html.Div([html.H3(title),dcc.Graph(id=ident, responsive=True,style={"height":"320px","minHeight":"320px"},config={"displaylogo":False})],
-                        className="panel comparison-plot")
     return html.Div([
-        html.Div([plot("trend-years","Five-year collision trend"),plot("change-months","Monthly change in collisions")],
-                 className="comparison-grid"),
+        html.Div([html.H3("Monthly change in collisions"),
+                  dcc.Graph(id="change-months", responsive=True, style={"height":"320px","minHeight":"320px"},
+                            config={"displaylogo":False})], className="panel comparison-plot"),
         html.Div([field("comparison-month","Map and casualty month",options(dict(enumerate(MONTHS,1)),"All months"),"all"),
                   html.Button(id="clear-month",hidden=True,title="Clear selected month"),
                   html.Div([html.Label("Minimum Then count per cell",htmlFor="min-baseline"),
@@ -626,17 +609,57 @@ table{width:100%;border-collapse:collapse;font-size:14px}th,td{text-align:left;p
 @media(max-width:650px){main,.headinner{width:92%}.headinner{display:block;padding:13px 0}.headinner p{max-width:none;margin-top:6px}.filterbar{grid-template-columns:repeat(2,minmax(0,1fr));gap:7px 10px}.filterbar button{grid-column:span 2;justify-self:end;min-height:32px}.kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:12px 0}.kpi:nth-child(3){padding-left:0;border:0}.tabs{gap:1px}.view-tab{padding:10px 8px!important;flex:1!important;font-size:14px}.sectiontop{align-items:flex-start;flex-direction:column;gap:8px}.metric{width:100%}.plot{height:335px}.cardhead{padding:10px 12px}.brand{font-size:14px}}
 .headinner{display:grid;grid-template-columns:1.2fr 1fr;gap:4vw;padding:0;align-items:center}
 .headinner>div{padding:24px 0}.headinner .story{max-width:56ch;margin-top:12px}
-.hero-relief{margin:0;background:#f1f4f5;display:grid;justify-items:center;align-content:center;color:var(--ink);padding:4px 12px 8px}
-.hero-relief img{width:100%;height:clamp(170px,15vw,230px);object-fit:contain;display:block}
-.hero-relief figcaption{font-size:14px;color:#42586c}.headinner h1{font-size:clamp(34px,4vw,60px)}
+.hero-relief{margin:0;display:grid;place-items:center}
+.hero-relief img{display:block;width:100%;height:clamp(225px,23vw,340px);object-fit:cover}
+.headinner h1{font-size:clamp(34px,4vw,60px)}
 @media(max-width:650px){.headinner{grid-template-columns:1fr;gap:0}.headinner>div{padding:15px 0}
-.hero-relief{margin-bottom:10px}.hero-relief img{height:150px}.headinner .story{margin-top:5px}}
+.hero-relief img{height:auto;max-height:240px}.headinner .story{margin-top:5px}}
 [hidden]{display:none!important}#two-years{display:flex;gap:8px}#two-years>div{flex:1}
-.comparison-grid{display:grid;grid-template-columns:1fr 1fr;gap:14px}.comparison-plot h3{margin:12px 16px;font:normal 24px var(--serif)}
-.comparison-grid .dash-graph{height:310px}.comparison-controls{display:flex;gap:16px;flex-wrap:wrap;align-items:end;margin:15px 0}
+.comparison-plot h3{margin:12px 16px;font:normal 24px var(--serif)}
+.comparison-controls{display:flex;gap:16px;flex-wrap:wrap;align-items:end;margin:15px 0}
 .comparison-controls input{height:38px;max-width:110px;padding:4px 8px}.comparison-kpis{grid-template-columns:repeat(5,minmax(0,1fr))}
 #compare-after{margin-top:16px}#clear-month{border-radius:20px}.comparison-kpis .note{font-variant-numeric:tabular-nums}
-@media(max-width:850px){.comparison-grid{grid-template-columns:1fr}.comparison-kpis{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}.tabs{flex-wrap:wrap}.comparison-plot .cardhead{flex-wrap:wrap}}
+@media(max-width:850px){.comparison-kpis{grid-template-columns:repeat(2,minmax(0,1fr));row-gap:12px}.tabs{flex-wrap:wrap}.comparison-plot .cardhead{flex-wrap:wrap}}
+
+/* Keep navigation ahead of the controls and results it changes. */
+.flow-editor .flow-picks{grid-template-columns:1fr 1fr auto;align-items:end}
+.flow-editor details{margin-top:8px;padding:4px 0 0;border:0}
+.flow-extra{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin-top:8px}
+@media(max-width:550px){.flow-editor .flow-picks,.flow-extra{grid-template-columns:1fr}
+  .flow-editor button{justify-self:start}}
+.headinner{grid-template-columns:minmax(0,2fr) minmax(0,3fr);gap:clamp(16px,3vw,48px)}
+.headinner h1{letter-spacing:-.04em}
+.headinner .brand{font-size:12px;letter-spacing:.11em}
+.tabs{margin-top:16px;border:0;border-bottom:1px solid var(--line);gap:4px}
+.view-tab{border-radius:5px 5px 0 0;min-height:44px}
+.view-tab:not(.selected-tab):hover{background:#e8eef0!important;color:var(--ink)!important}
+.view-tab.selected-tab{box-shadow:inset 0 -3px #d59a53}
+.filterbar{grid-template-columns:minmax(178px,1fr) minmax(120px,1fr) minmax(120px,1fr) minmax(145px,1.35fr) auto;gap:12px}
+.filterbar>div,#two-years>div{min-width:0}
+.filterbar select,.filterbar button{height:42px}
+.kpis{gap:1px;background:var(--line);border:1px solid var(--line);border-radius:7px;overflow:hidden}
+.kpis>.kpi{padding:10px 14px;background:white;border:0}
+.kpi strong{margin:2px 0;letter-spacing:-.035em}
+.sectiontop .eyebrow{display:block;color:var(--accent);font-size:11px;letter-spacing:.12em;text-transform:uppercase;margin-bottom:4px}
+@media(max-width:950px){
+  .filterbar{grid-template-columns:minmax(170px,1.25fr) 1fr 1fr;gap:8px 12px}
+  .filterbar>div:has(#district){grid-column:span 2}
+  .filterbar #reset{align-self:end;justify-self:start}
+  .comparison-kpis{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .comparison-kpis>.kpi:last-child{grid-column:span 2}
+}
+@media(max-width:650px){
+  .headinner{display:block}.headinner .story{margin-top:6px}
+  .headinner{padding-bottom:14px}
+  .tabs{display:grid!important;grid-template-columns:1fr 1fr;gap:3px;padding:3px;background:#e6ebed;border:0;border-radius:7px;margin-top:12px}
+  .tabs .view-tab{width:100%!important;border-radius:4px;display:grid;place-items:center}
+  .filterbar{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .filterbar>div:has(#district){grid-column:auto}
+  .filterbar:has(#two-years:not([hidden])) #two-years{grid-column:1/-1}
+  .filterbar #reset{grid-column:2;justify-self:stretch}
+  .kpis,.comparison-kpis{grid-template-columns:repeat(2,minmax(0,1fr));gap:1px}
+  .kpis>.kpi{padding:8px 10px}.kpi .note{font-size:13px}
+}
 """
 app.index_string = app.index_string.replace("</head>", "<style>" + CSS + "</style></head>").replace(
     "<html>", '<html lang="en">')
@@ -644,7 +667,7 @@ VIEWS = {
     "where": ("Spatial hotspots", "Where do collisions cluster?",
               "Darker hexagons contain more matching collisions. Zoom in to see individual collision pins."),
     "when": ("Time patterns", "When are collisions most frequent?",
-             "Read across a weekday to compare hourly counts in local time. Brighter cells mean more "
+             "Read across a weekday to compare hourly counts in local time. Darker cells mean more "
              "recorded collisions. Hover for the count and the percentage that were serious or fatal."),
     "who": ("Collision dynamics", "Who was injured, and what was involved?",
             "Each person contributes one path. For pedestrians, the middle column identifies the linked vehicle. "
@@ -660,11 +683,14 @@ app.layout = html.Div([
         html.H1("Road Safety Atlas"),
         html.P("Locate collision hotspots, compare their busiest hours, then trace who was injured and what was involved.",
                className="story")]),
-        html.Figure([html.Img(src=app.get_asset_url("national-collision-relief.webp"),
-                         alt="Oblique relief of Great Britain with tall collision-count peaks around major cities."),
-                     html.Figcaption(f"National collision relief · {YEARS[0]}–{YEARS[-1]}")], className="hero-relief")
+        html.Figure(html.Img(src=app.get_asset_url("atlas-relief.svg"), alt=""),
+                    className="hero-relief", **{"aria-hidden": "true"})
         ], className="headinner")),
     html.Main([
+        dcc.Tabs(id="active-view", value="where", className="tabs", mobile_breakpoint=0,
+                 children=[dcc.Tab(label=label, value=t, className="view-tab",
+                                   selected_className="selected-tab")
+                           for t, label in zip(VIEWS, ["Where", "When", "Who & What", "Then vs Now"])]),
         html.Section([
             html.Div(field("year", "Reporting year", options({str(y): str(y) for y in YEARS}, "All years"), "all"),id="one-year"),
             html.Div([field("then-year","Then",year_options(YEARS[:-1]),YEARS[0]),
@@ -682,10 +708,6 @@ app.layout = html.Div([
                       kpi("Peak risk window", "peak", "Most incidents in a two-hour window")],
                      id="ordinary-kpis", className="kpis", **{"aria-label": "Selection summary", "aria-live": "polite"}),
         html.Section(id="comparison-kpis",className="kpis comparison-kpis",hidden=True, **{"aria-live":"polite"}),
-        dcc.Tabs(id="active-view", value="where", className="tabs", mobile_breakpoint=0,
-                 children=[dcc.Tab(label=label, value=t, className="view-tab",
-                                   selected_className="selected-tab")
-                           for t, label in zip(VIEWS, ["Where · Hotspots", "When · Timing", "Who & what · Dynamics","Then vs Now"])]),
         html.Section([html.Div([html.Div([html.Div(id="rq", className="eyebrow"), html.H2(id="question")]),
                      ], className="sectiontop"), flow_editor(), compare_panel(), spatial_panel(),
                      html.Div([html.Div([html.H3("Which road users saw the largest change?"),
@@ -708,19 +730,20 @@ def reset_filters(_):
 
 
 
-@app.callback(*[Output(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail", "layout", "focus")],
+@app.callback(*[Output(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail")],
+              Output("flow-focus", "data"),
               Input("flow-reset", "n_clicks"), Input("people-graph", "clickData", allow_optional=True),
-              State("flow-focus", "value"), prevent_initial_call=True)
+              State("flow-focus", "data"), prevent_initial_call=True)
 def edit_flow(_, click, current):
     if ctx.triggered_id == "flow-reset":
-        return [], [], [], DEFAULT_DETAIL, "all", "all"
+        return [], [], [], DEFAULT_DETAIL, "all"
     point = next(iter((click or {}).get("points", [])), {})
     # Dash exposes scalar Sankey node fields in clickData. Links lack node depth.
     depth, label = point.get("depth"), point.get("label")
     if depth in (0, 1, 2) and isinstance(label, str):
         key = f"{list(FLOW_STAGES)[depth]}:{label}"
-        return (no_update,) * 5 + ("all" if current == key else key,)
-    return (no_update,) * 6
+        return (no_update,) * 4 + ("all" if current == key else key,)
+    return (no_update,) * 5
 
 
 def filter_key(year, severity, weather, district):
@@ -759,8 +782,9 @@ def summary(*selection):
 
 @app.callback(Output("rq", "children"), Output("question", "children"), Output("help", "children"),
               Output("spatial-panel", "hidden"), Output("flow-wrap", "hidden"), Output("charts", "children"),
-              Input("active-view", "value"), *[Input(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail", "layout", "focus")], *FILTERS)
-def render(view, groups, contexts, outcomes, detail, spacing, focus, *selection):
+              Input("active-view", "value"), *[Input(f"flow-{i}", "value") for i in ("group", "context", "outcome", "detail")],
+              Input("flow-focus", "data"), *FILTERS)
+def render(view, groups, contexts, outcomes, detail, focus, *selection):
     key = filter_key(*selection)
     label, title, caption = VIEWS[view]
     if view == "where":
@@ -770,7 +794,7 @@ def render(view, groups, contexts, outcomes, detail, spacing, focus, *selection)
     elif view == "compare":
         chart = None
     else:
-        chart = people_chart(key, groups, contexts, outcomes, detail, spacing, focus)
+        chart = people_chart(key, groups, contexts, outcomes, detail, focus)
     return label, title, caption, view not in ("where","compare"), view != "who", chart
 
 
@@ -808,12 +832,12 @@ def reset_comparison(_):
     return str(YEARS[0]),str(YEARS[-1]),0,"all"
 
 
-@app.callback(Output("trend-years","figure"),Output("change-months","figure"),Output("change-users","figure"),
+@app.callback(Output("change-months","figure"),Output("change-users","figure"),
               Input("active-view","value"),Input("then-year","value"),Input("now-year","value"),
               Input("comparison-month","value"),Input("casualty-measure","value"),*FILTERS[1:])
 def update_comparison(view, then, now, month, measure, *selection):
     if view != "compare":
-        return (no_update,)*3
+        return (no_update,)*2
     return compare_plots(int(then),int(now),filter_key("all",*selection)[1:],
                          0 if month=="all" else int(month), measure)
 
