@@ -1,5 +1,5 @@
 The local authority district filter displays area names but filters STATS19 records by their original codes. [District names](data/district-names.csv) come from the DfT road safety data guide (`local_authority_ons_district`), supplemented with Somerset West and Taunton, Barnsley and Sheffield.
-Select **Theatre mode** on the collision map to fill the browser tab. Press **Escape** or select **Exit theatre mode** to return without resetting the map or filters.
+Select **Full screen mode** on the collision map to fill the browser tab. Press **Escape** or select **Exit full screen mode** to return without resetting the map or filters.
 
 Scroll over the map for fine zoom adjustments around the pointer. The **+** and **−** buttons and keys zoom in or out by a factor of 1.25.
 
