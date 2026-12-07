@@ -1,0 +1,1 @@
+"""Road Safety Atlas dashboard."""
